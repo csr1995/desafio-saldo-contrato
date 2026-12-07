@@ -1,0 +1,30 @@
+# Regras do contrato de dados em DQDL (AWS Glue Data Quality).
+#
+# Status: EQUIVALÊNCIA DOCUMENTADA, não executada neste repositório. As regras rodam em PySpark
+# (src/saldo_contrato/transforms/silver.py) porque precisam marcar o MOTIVO por linha e alimentar
+# a quarentena. Este arquivo mostra como migrar para o Glue DQ (docs/04, melhoria 11):
+#   - avaliação no job com EvaluateDataQuality e ruleEvaluation por linha (rowLevelOutcomes);
+#   - o domínio COSIF entra como fonte adicional com o alias "cosif".
+# O que NÃO migra direto: unicidade contra os aprovados de dias anteriores (R04) e cópia exata
+# por hash (R10). Ficam em PySpark ou em CustomSql sobre uma visão preparada.
+
+Rules = [
+    # R01 completude
+    IsComplete "id_transacao", IsComplete "id_contrato", IsComplete "id_conta",
+    IsComplete "cod_agencia", IsComplete "tipo_contrato", IsComplete "tipo_lancamento",
+    IsComplete "valor_lancamento", IsComplete "dt_lancamento", IsComplete "dt_processamento",
+    IsComplete "cod_cosif", IsComplete "flag_estorno", IsComplete "id_lote",
+    # R03 unicidade no lote
+    IsUnique "id_transacao",
+    # R05 valor positivo
+    ColumnValues "valor_lancamento" > 0,
+    # R06 data do lançamento não posterior ao processamento (data com data)
+    CustomSql "select count(*) from primary where to_date(dt_lancamento) > dt_processamento" = 0,
+    # R07 COSIF no domínio
+    ReferentialIntegrity "cod_cosif" "cosif.cod_cosif" = 1.0,
+    # R08 domínios do contrato
+    ColumnValues "tipo_contrato" in ["CC", "POUP", "CDB", "LCI", "CONSORCIO", "SEGURO"],
+    ColumnValues "tipo_lancamento" in ["DEBITO", "CREDITO", "TARIFA", "JUROS", "IOF"],
+    # Circuit breaker equivalente (lote vazio também barra)
+    RowCount > 0
+]

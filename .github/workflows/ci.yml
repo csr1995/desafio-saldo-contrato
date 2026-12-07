@@ -1,0 +1,42 @@
+# CI: testes das transformações e dos jobs + validação da infraestrutura a cada push/PR.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"          # mesma versão do Glue 5.1
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: pip install -r requirements.txt
+      - name: Testes unitários, de equivalência e de integração dos jobs
+        run: pytest -q tests
+      - name: Calculadora de dimensionamento roda com os valores padrão
+        run: python scripts/dimensionamento.py
+
+  infraestrutura:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Terraform fmt e validate
+        working-directory: infra/terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: Definição da Step Function é JSON válido
+        run: python -m json.tool infra/stepfunctions/pipeline_saldo.asl.json > /dev/null
+
+  # Deploy (fora do escopo do desafio): em merge na main, publicaria o zip de módulos e os scripts
+  # no S3 e rodaria terraform apply por ambiente (dev -> hml -> prd), com aprovação manual em prd.

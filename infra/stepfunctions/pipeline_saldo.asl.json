@@ -1,0 +1,483 @@
+{
+  "Comment": "Pipeline de saldo por contrato: Bronze -> Silver (DQ) -> Gold. Disparo por evento S3 (_SUCCESS do lote) ou manual para reprocessamento: {\"dt_processamento\": \"AAAA-MM-DD\", \"dt_fim\": \"AAAA-MM-DD\", \"reingerir\": false}. Um lock no DynamoDB impede duas execuções simultâneas.",
+  "TimeoutSeconds": 21600,
+  "StartAt": "OrigemDoDisparo",
+  "States": {
+    "OrigemDoDisparo": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.dt_processamento",
+          "IsPresent": true,
+          "Next": "ValidarEntradaManual"
+        }
+      ],
+      "Default": "EntradaPorEventoS3"
+    },
+    "ValidarEntradaManual": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.dt_fim",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.reingerir",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.reingerir",
+              "IsBoolean": true
+            }
+          ],
+          "Next": "MontarEntradaManual"
+        }
+      ],
+      "Default": "EntradaInvalida"
+    },
+    "EntradaInvalida": {
+      "Type": "Fail",
+      "Error": "EntradaInvalida",
+      "Cause": "Entrada manual exige dt_processamento, dt_fim e reingerir (true|false)"
+    },
+    "MontarEntradaManual": {
+      "Type": "Pass",
+      "Parameters": {
+        "dt_processamento.$": "$.dt_processamento",
+        "dt_fim.$": "$.dt_fim",
+        "reingerir.$": "$.reingerir",
+        "source_path.$": "States.Format('s3://${bucket_lake}/landing/fin_contabilidade/dt_processamento={}/', $.dt_processamento)"
+      },
+      "Next": "AdquirirLock"
+    },
+    "EntradaPorEventoS3": {
+      "Comment": "Chave: landing/fin_contabilidade/dt_processamento=AAAA-MM-DD/_SUCCESS. A data vem do lote, nunca do relógio: às 22h BRT o horário UTC da execução já é o dia seguinte.",
+      "Type": "Pass",
+      "Parameters": {
+        "dt.$": "States.ArrayGetItem(States.StringSplit(States.ArrayGetItem(States.StringSplit($.detail.object.key, '='), 1), '/'), 0)"
+      },
+      "Next": "MontarEntradaEvento"
+    },
+    "MontarEntradaEvento": {
+      "Type": "Pass",
+      "Parameters": {
+        "dt_processamento.$": "$.dt",
+        "dt_fim.$": "$.dt",
+        "reingerir": true,
+        "source_path.$": "States.Format('s3://${bucket_lake}/landing/fin_contabilidade/dt_processamento={}/', $.dt)"
+      },
+      "Next": "AdquirirLock"
+    },
+    "AdquirirLock": {
+      "Comment": "Um pipeline por vez. O saldo é acumulado e os intervalos de reprocessamento se sobrepõem, então o lock é do pipeline inteiro, não do dia.",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${tabela_lock}",
+        "Item": {
+          "pk": {
+            "S": "pipeline_saldo_contrato"
+          },
+          "execucao": {
+            "S.$": "$$.Execution.Id"
+          },
+          "inicio": {
+            "S.$": "$$.Execution.StartTime"
+          },
+          "dt_processamento": {
+            "S.$": "$.dt_processamento"
+          },
+          "dt_fim": {
+            "S.$": "$.dt_fim"
+          }
+        },
+        "ConditionExpression": "attribute_not_exists(pk)"
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ProvisionedThroughputExceededException",
+            "DynamoDB.InternalServerErrorException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ConditionalCheckFailedException"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarExecucaoConcorrente"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalhaTecnicaSemLock"
+        }
+      ],
+      "Next": "DeveReingerir"
+    },
+    "DeveReingerir": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.reingerir",
+          "BooleanEquals": true,
+          "Next": "Bronze"
+        }
+      ],
+      "Default": "Silver"
+    },
+    "Bronze": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${job_bronze}",
+        "Arguments": {
+          "--source_path.$": "$.source_path",
+          "--cosif_path": "s3://${bucket_lake}/referencia/cosif/",
+          "--formato_origem": "parquet"
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Glue.ConcurrentRunsExceededException",
+            "Glue.AWSGlueException"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 1
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalhaTecnica"
+        }
+      ],
+      "Next": "Silver"
+    },
+    "Silver": {
+      "Comment": "Sem Retry para TaskFailed: falha de DQ (circuit breaker) é determinística. O Catch separa falha de dado de falha técnica.",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${job_silver}",
+        "Arguments": {
+          "--dt_processamento.$": "$.dt_processamento",
+          "--dt_fim.$": "$.dt_fim"
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Glue.ConcurrentRunsExceededException",
+            "Glue.AWSGlueException"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "ClassificarFalhaSilver"
+        }
+      ],
+      "Next": "Gold"
+    },
+    "ClassificarFalhaSilver": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.erro.Cause",
+          "StringMatches": "*LoteRejeitado*",
+          "Next": "NotificarLoteRejeitado"
+        }
+      ],
+      "Default": "SilverSegundaTentativa"
+    },
+    "SilverSegundaTentativa": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${job_silver}",
+        "Arguments": {
+          "--dt_processamento.$": "$.dt_processamento",
+          "--dt_fim.$": "$.dt_fim"
+        }
+      },
+      "ResultPath": null,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalhaTecnica"
+        }
+      ],
+      "Next": "Gold"
+    },
+    "Gold": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${job_gold}",
+        "Arguments": {
+          "--dt_processamento.$": "$.dt_processamento",
+          "--dt_fim.$": "$.dt_fim"
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Glue.ConcurrentRunsExceededException",
+            "Glue.AWSGlueException"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 1
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalhaTecnica"
+        }
+      ],
+      "Next": "LiberarLock"
+    },
+    "LiberarLock": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:deleteItem",
+      "Parameters": {
+        "TableName": "${tabela_lock}",
+        "Key": {
+          "pk": {
+            "S": "pipeline_saldo_contrato"
+          }
+        },
+        "ConditionExpression": "execucao = :eu",
+        "ExpressionAttributeValues": {
+          ":eu": {
+            "S.$": "$$.Execution.Id"
+          }
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "NotificarSucesso"
+    },
+    "NotificarSucesso": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${topico_sns}",
+        "Subject": "Saldo por contrato: fechamento concluído",
+        "Message.$": "States.Format('Pipeline concluído para {} a {}', $.dt_processamento, $.dt_fim)"
+      },
+      "End": true
+    },
+    "NotificarLoteRejeitado": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${topico_sns}",
+        "Subject": "Saldo por contrato: LOTE REJEITADO pela qualidade de dados",
+        "Message.$": "States.Format('Período {} a {}. Rejeição acima do limite. Ver silver.dq_metricas e silver.fin_contabilidade_quarentena. Causa: {}', $.dt_processamento, $.dt_fim, $.erro.Cause)"
+      },
+      "ResultPath": null,
+      "Next": "LiberarLockFalhaDados",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": null,
+          "Next": "LiberarLockFalhaDados"
+        }
+      ]
+    },
+    "NotificarFalhaTecnica": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${topico_sns}",
+        "Subject": "Saldo por contrato: FALHA TÉCNICA",
+        "Message.$": "States.Format('Período {} a {}. Corrigir e reexecutar manualmente (pipeline idempotente). Causa: {}', $.dt_processamento, $.dt_fim, $.erro.Cause)"
+      },
+      "ResultPath": null,
+      "Next": "LiberarLockFalhaTecnica",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": null,
+          "Next": "LiberarLockFalhaTecnica"
+        }
+      ]
+    },
+    "LiberarLockFalhaDados": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:deleteItem",
+      "Parameters": {
+        "TableName": "${tabela_lock}",
+        "Key": {
+          "pk": {
+            "S": "pipeline_saldo_contrato"
+          }
+        },
+        "ConditionExpression": "execucao = :eu",
+        "ExpressionAttributeValues": {
+          ":eu": {
+            "S.$": "$$.Execution.Id"
+          }
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": null,
+          "Next": "FalhaDeDados"
+        }
+      ],
+      "Next": "FalhaDeDados"
+    },
+    "LiberarLockFalhaTecnica": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:deleteItem",
+      "Parameters": {
+        "TableName": "${tabela_lock}",
+        "Key": {
+          "pk": {
+            "S": "pipeline_saldo_contrato"
+          }
+        },
+        "ConditionExpression": "execucao = :eu",
+        "ExpressionAttributeValues": {
+          ":eu": {
+            "S.$": "$$.Execution.Id"
+          }
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": null,
+          "Next": "FalhaTecnica"
+        }
+      ],
+      "Next": "FalhaTecnica"
+    },
+    "NotificarExecucaoConcorrente": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${topico_sns}",
+        "Subject": "Saldo por contrato: execução recusada (outra em andamento)",
+        "Message.$": "States.Format('Pedido para {} a {} recusado: há outra execução com o lock. Aguardar e reexecutar. Lock preso sem execução ativa: ver runbook.', $.dt_processamento, $.dt_fim)"
+      },
+      "ResultPath": null,
+      "Next": "ExecucaoConcorrente"
+    },
+    "NotificarFalhaTecnicaSemLock": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${topico_sns}",
+        "Subject": "Saldo por contrato: FALHA TÉCNICA ao adquirir o lock",
+        "Message.$": "States.Format('Período {} a {}. Causa: {}', $.dt_processamento, $.dt_fim, $.erro.Cause)"
+      },
+      "ResultPath": null,
+      "Next": "FalhaTecnica"
+    },
+    "FalhaDeDados": {
+      "Type": "Fail",
+      "Error": "LoteRejeitado",
+      "Cause": "Qualidade de dados abaixo do limite"
+    },
+    "FalhaTecnica": {
+      "Type": "Fail",
+      "Error": "FalhaTecnica",
+      "Cause": "Job falhou após tentativas"
+    },
+    "ExecucaoConcorrente": {
+      "Type": "Fail",
+      "Error": "ExecucaoConcorrente",
+      "Cause": "Outra execução detém o lock do pipeline"
+    }
+  }
+}

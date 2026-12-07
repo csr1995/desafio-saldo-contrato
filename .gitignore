@@ -1,0 +1,9 @@
+warehouse/
+spark-warehouse/
+metastore_db/
+dist/
+__pycache__/
+.pytest_cache/
+dados/*.csv
+.terraform/
+*.tfstate*

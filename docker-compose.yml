@@ -1,0 +1,37 @@
+# Uso:
+#   docker compose build
+#   docker compose run --rm app tudo        # testes + pipeline + consultas
+#   docker compose run --rm app pipeline    # só o pipeline (3 dias)
+#   docker compose run --rm app reprocessar # prova de idempotência
+#   docker compose run --rm app consultar   # consultas de demonstração
+#   docker compose run --rm app plano       # plano físico do Spark (broadcast, shuffles, AQE)
+#   docker compose run --rm app breaker     # demonstra o circuit breaker barrando um lote
+#   docker compose run --rm app dimensionamento  # workers e custo do Glue com premissas medidas
+#   docker compose run --rm app testes      # testes unitários
+#   docker compose run --rm app limpar      # apaga o warehouse local
+#   docker compose run --rm app shell       # terminal dentro do container
+#   docker compose run --rm terraform       # valida o Terraform (fmt + validate)
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: desafio-saldo-contrato:local
+    volumes:
+      - .:/workspace          # código e dados do host; o warehouse Iceberg fica visível em ./warehouse
+    ports:
+      - "4040:4040"           # Spark UI durante a execução (útil na demonstração)
+    environment:
+      - DRIVER_MEMORY=${DRIVER_MEMORY:-3g}
+      - SPARK_CONF_DIR=/workspace/docker/spark-conf   # logs enxutos (docker/spark-conf/log4j2.properties)
+    command: ["tudo"]
+
+  terraform:
+    image: hashicorp/terraform:1.9
+    profiles: ["infra"]
+    working_dir: /infra/terraform
+    volumes:
+      - ./infra:/infra
+    entrypoint: ["sh", "-c"]
+    # fmt só reporta diferenças de formatação; quem reprova é o validate.
+    command: ["terraform fmt -check -recursive -diff; terraform init -backend=false -input=false && terraform validate"]
